@@ -100,9 +100,7 @@ int main(int argc, char *argv[]) {
     }
 
 printf("init: reaping children\n");
-    spawn("/ram/bin/sh", "sh", NULL);
-    spawn("/ram/bin/evdev_test", "evdev_test", NULL);
-    spawn("/ram/bin/evdev_test", "evdev_test", "/dev/event1");
+    spawn("/ram/bin/desktop", "desktop", NULL);
     for (;;) {
         int st = 0;
         int r = (int)__do_syscall_ret(
