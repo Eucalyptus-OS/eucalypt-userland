@@ -1,6 +1,5 @@
 #include <dirent.h>
 #include <errno.h>
-#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -26,13 +25,22 @@ static void spawn(const char *path, const char *name, const char *arg) {
         if (arg)
             argv[i++] = (char *)arg;
         argv[i] = NULL;
-        char *const envp[] = { NULL };
+        char *const envp[] = { "PATH=/ram/bin:/bin", "HOME=/home", NULL };
         execve(path, argv, envp);
         printf("init: execve(%s) failed: %s\n", path, strerror(errno));
-        _exit(1);
+        _exit(127);
     } else if (pid < 0) {
         printf("init: fork for %s failed: %s\n", name, strerror(errno));
     }
+}
+
+static void print_motd(void) {
+    printf("\n");
+    printf("  eucalypt os\n");
+    printf("  shell: /ram/bin/sh   home: /home (ramfs)\n");
+    printf("  tip:   run 'desktop' for the GUI\n");
+    printf("  tip:   run 'install /dev/sda' to persist /bins\n");
+    printf("\n");
 }
 
 int main(int argc, char *argv[]) {
@@ -57,6 +65,10 @@ int main(int argc, char *argv[]) {
         report("uname", 0);
     }
 
+    // Default to writable home.
+    if (chdir("/home") != 0)
+        chdir("/");
+
     char cwd[256];
     if (getcwd(cwd, sizeof(cwd)) != NULL) {
         printf("init: cwd=%s\n", cwd);
@@ -74,37 +86,38 @@ int main(int argc, char *argv[]) {
         report("malloc/free", 0);
     }
 
+    // Quick listing of available binaries.
     DIR *d = opendir("/ram/bin");
     if (d) {
         int seen = 0;
         struct dirent *ent;
         while ((ent = readdir(d)) != NULL) {
-            if (ent->d_name[0] != '.') {
+            if (ent->d_name[0] != '.')
                 seen++;
-                printf("init: bin: %s\n", ent->d_name);
-            }
         }
         closedir(d);
+        printf("init: /ram/bin entries=%d\n", seen);
         report("opendir/readdir", seen > 0);
     } else {
         report("opendir/readdir", 0);
     }
 
-    int fd = open("/ram/bin/syscall_test", O_RDONLY);
-    if (fd >= 0) {
-        struct stat st;
-        report("open/fstat", fstat(fd, &st) == 0 && st.st_size > 0);
-        close(fd);
-    } else {
-        report("open/fstat", 0);
-    }
+    print_motd();
 
-printf("init: reaping children\n");
-    spawn("/ram/bin/desktop", "desktop", NULL);
+    // Boot into an interactive shell; the compositor can be started with `desktop`.
+    printf("init: starting /ram/bin/sh\n");
+    spawn("/ram/bin/sh", "sh", NULL);
+
+    // Reap children forever (init must not exit).
     for (;;) {
         int st = 0;
         int r = (int)__do_syscall_ret(
-            (unsigned long)__do_syscall3(SYS_WAITPID, -1, (scw)&st, (scw)0));
-        printf("init: reaped %d status=%d\n", r, st);
+            (unsigned long)__do_syscall3(SYS_WAITPID, -1, (scw)&st, 0));
+        if (r < 0) {
+            // Nothing to reap / error; avoid busy-looping.
+            for (volatile int i = 0; i < 1000000; i++) { }
+        } else {
+            printf("init: reaped pid=%d status=%d\n", r, st);
+        }
     }
 }

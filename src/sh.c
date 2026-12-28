@@ -15,8 +15,6 @@
 
 extern char **environ;
 
-/* ---------- raw syscall shims (mlibc lacks these sysdeps) ---------- */
-
 typedef long scw;
 extern long __do_syscall_ret(unsigned long);
 extern scw __do_syscall2(long, scw, scw);
@@ -44,8 +42,6 @@ static int k_waitpid(int pid, int *status, int options) {
         (unsigned long)__do_syscall3(SYS_WAITPID, pid, (scw)status, (scw)options));
 }
 
-/* ---------- globals ---------- */
-
 #define MAXLINE 4096
 #define MAX_TOK 512
 #define MAX_CMD 32
@@ -70,7 +66,7 @@ static int is_tty_fd(int fd) {
     return (st.st_mode & S_IFMT) == S_IFCHR;
 }
 
-static void init_environment(void) {
+static void init_environment() {
     setenv("PATH", "/ram/bin:/bin", 1);
     setenv("HOME", "/", 1);
     if (!getenv("PWD")) {
@@ -84,9 +80,8 @@ static void init_environment(void) {
     const char *l = getenv("SHLVL");
     snprintf(shlvl, sizeof(shlvl), "%d", (l && *l) ? atoi(l) + 1 : 1);
     setenv("SHLVL", shlvl, 1);
+    chdir("/home");
 }
-
-/* ---------- terminal ---------- */
 
 static void tm_cooked(void) {
     struct termios t;
@@ -103,11 +98,6 @@ static void tm_cooked(void) {
     (void)k_tcsetattr(&t);
 }
 
-/* ---------- line input ---------- */
-
-/* Line-buffered reader for fd 0. Handles tty and regular files/pipes, where
- * one read() may return many lines: bytes after the newline are kept for the
- * next call. Returns length (0 = empty line), -1 on error, -2 on EOF. */
 static char lbuf[MAXLINE];
 static int lb_pos, lb_len;
 
@@ -135,7 +125,7 @@ static int read_line(char *out, int max) {
                     out[n++] = lbuf[lb_pos++];
                 break;
             }
-            return -2; /* EOF on clean line start */
+            return -2;
         }
         lb_pos = 0;
         lb_len = (int)r;
@@ -143,8 +133,6 @@ static int read_line(char *out, int max) {
     out[n] = '\0';
     return n;
 }
-
-/* ---------- signals ---------- */
 
 static void set_handler(int sig, void (*fn)(int)) {
     struct sigaction sa;
@@ -171,25 +159,23 @@ static void child_reset_signals(void) {
     set_handler(SIGPIPE, SIG_DFL);
 }
 
-/* ---------- tokenizer ---------- */
-
 enum {
     T_WORD = 0,
-    T_PIPE,   /* |  */
-    T_SEMI,   /* ;  */
-    T_AND,    /* && */
-    T_OR,     /* || */
-    T_BG,     /* &  */
-    T_RIN,    /* <  */
-    T_ROUT,   /* >  */
-    T_RAPP,   /* >> */
-    T_R2OUT,  /* 2> */
-    T_R2APP   /* 2>> */
+    T_PIPE,   // |
+    T_SEMI,   // ;
+    T_AND,    // &&
+    T_OR,     // ||
+    T_BG,     // &
+    T_RIN,    // <
+    T_ROUT,   // >
+    T_RAPP,   // >>
+    T_R2OUT,  // 2>
+    T_R2APP   // 2>>
 };
 
 struct tok {
     int type;
-    const char *s; /* for T_WORD: start of the raw slice into the line */
+    const char *s;
     int len;
 };
 
@@ -244,7 +230,7 @@ static int tokenize(const char *line, struct tok *toks, int max) {
                 p += 2;
             }
         } else {
-            /* word: quotes keep scanning; backslash escapes next char */
+            // word: quotes keep scanning; backslash escapes next char
             char quote = 0;
             while (*p) {
                 char c = *p;
@@ -286,7 +272,7 @@ static int tokenize(const char *line, struct tok *toks, int max) {
         n++;
     }
 
-    /* a redirection operator with no target is dropped */
+    // a redirection operator with no target is dropped
     for (int i = 0; i < n; i++) {
         if (tok_is_redir(toks[i].type) &&
             (i + 1 >= n || toks[i + 1].type != T_WORD)) {
@@ -299,11 +285,10 @@ static int tokenize(const char *line, struct tok *toks, int max) {
     return n;
 }
 
-/* ---------- expansion ---------- */
 
 static void expand_var(const char **pp, const char *end, char *out, int *op, int maxout) {
     const char *p = *pp;
-    p++; /* skip '$' */
+    p++; // skip '$'
 
     if (p < end && *p == '{') {
         char name[64];
@@ -352,7 +337,7 @@ static void expand_var(const char **pp, const char *end, char *out, int *op, int
     *pp = p;
 }
 
-/* expand a raw token slice into a malloc'd string */
+// expand a raw token slice into a malloc'd string
 static char *expand_word(const char *s, int len) {
     const char *end = s + len;
     const char *p = s;
@@ -435,11 +420,9 @@ static char *expand_word(const char *s, int len) {
     return out;
 }
 
-/* ---------- parsing ---------- */
-
 struct redir {
     int fd;
-    int flags; /* open flags */
+    int flags; // open flags
     char *target;
 };
 
@@ -505,8 +488,7 @@ static void pipe_free(struct pipeline *p) {
     p->ncmd = 0;
 }
 
-/* parse one pipeline from toks[*ip]; advances *ip past pipe/sep/bg tokens.
- * returns: 1 parsed a non-empty segment, 0 empty segment, -1 syntax error */
+// parse one pipeline from toks[*ip]; advances *ip past pipe/sep/bg tokens. * returns: 1 parsed a non-empty segment, 0 empty segment, -1 syntax error
 static int parse_pipeline(struct tok *toks, int nt, int *ip, struct pipeline *out) {
     memset(out, 0, sizeof(*out));
 
@@ -556,12 +538,12 @@ static int parse_pipeline(struct tok *toks, int nt, int *ip, struct pipeline *ou
             break;
     }
 
-    /* empty segment (e.g. stray ';') */
+    // empty segment (e.g. stray ';')
     if (out->ncmd == 1 && out->cmds[0].nargv == 0 && out->cmds[0].nredir == 0) {
         out->ncmd = 0;
         return 0;
     }
-    /* a middle command in a pipe must have a program */
+    // a middle command in a pipe must have a program
     for (int i = 0; i < out->ncmd; i++)
         if (out->cmds[i].nargv == 0 && out->cmds[i].nredir == 0) {
             pipe_free(out);
@@ -570,11 +552,9 @@ static int parse_pipeline(struct tok *toks, int nt, int *ip, struct pipeline *ou
     return 1;
 }
 
-/* ---------- job table ---------- */
-
 struct jproc {
     int pid;
-    int state; /* 0 running, 1 stopped, 2 done */
+    int state; // 0 running, 1 stopped, 2 done
 };
 
 struct job {
@@ -644,7 +624,7 @@ static void job_remove(struct job *jb) {
     jb->used = 0;
 }
 
-/* non-blocking reap of finished/stopped background jobs */
+// non-blocking reap of finished/stopped background jobs
 static void check_background(void) {
     for (int i = 0; i < MAX_JOBS; i++) {
         struct job *jb = &jobs[i];
@@ -674,8 +654,6 @@ static void check_background(void) {
         }
     }
 }
-
-/* ---------- builtins ---------- */
 
 static void cmd_echo(char **argv) {
     int nflag = 0;
@@ -777,8 +755,6 @@ static int run_builtin(char **argv) {
     return -1;
 }
 
-/* ---------- execution ---------- */
-
 static void spawn_child(struct cmd *c, int pgid, int (*pipes)[2], int npipe,
                         int idx, int ncmd, int jc) {
     if (jc) {
@@ -870,7 +846,7 @@ static int run_pipeline(struct pipeline *p, int jc) {
             memset(jb, 0, sizeof(*jb));
             jb->used = 1;
         } else {
-            jb = &local; /* non-interactive bg: track but never poll */
+            jb = &local; // non-interactive bg: track but never poll
         }
         const char *cl = ncmd == 1 && p->cmds[0].nargv > 0
                              ? p->cmds[0].argv[0]
@@ -909,7 +885,7 @@ static int run_pipeline(struct pipeline *p, int jc) {
         return 0;
     }
 
-    /* foreground */
+    // foreground
     if (jc) {
         tcsetpgrp(0, pgid);
         tm_cooked();
@@ -956,8 +932,6 @@ static int run_pipeline(struct pipeline *p, int jc) {
     return ret;
 }
 
-/* ---------- top-level line runner ---------- */
-
 enum { SEP_NONE, SEP_AND, SEP_OR };
 
 static void run_line(const char *line) {
@@ -972,7 +946,7 @@ static void run_line(const char *line) {
     int first = 1;
 
     while (i < nt) {
-        /* skip stray separators so an empty segment can't loop forever */
+        // skip stray separators so an empty segment can't loop forever
         while (i < nt && (toks[i].type == T_SEMI || toks[i].type == T_BG ||
                           toks[i].type == T_AND || toks[i].type == T_OR))
             i++;
@@ -1029,7 +1003,7 @@ static void run_line(const char *line) {
         }
 
         if (should_run) {
-            /* builtins run inline: only when single, un-redirected, fg */
+            // builtins run inline: only when single, un-redirected, fg
             if (!P.bg && P.ncmd == 1 && P.cmds[0].nredir == 0 &&
                 P.cmds[0].nargv > 0) {
                 int st = run_builtin(P.cmds[0].argv);
@@ -1058,8 +1032,6 @@ static void run_line(const char *line) {
             break;
     }
 }
-
-/* ---------- main ---------- */
 
 static void print_prompt(void) {
     char cwd[512];
@@ -1117,9 +1089,9 @@ int main(int argc, char **argv) {
         }
         int n = read_line(line, sizeof(line));
         if (n < 0)
-            break; /* -1 error, -2 EOF */
+            break; // -1 error, -2 EOF
         if (n == 0)
-            continue; /* empty line (Enter) or blank script line */
+            continue; // empty line (Enter) or blank script line
         run_line(line);
         if (want_exit >= 0)
             break;
