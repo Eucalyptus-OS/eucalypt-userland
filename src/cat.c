@@ -7,34 +7,43 @@
 static int copy_fd(int in) {
     char buf[4096];
     for (;;) {
-        long n = read(in, buf, sizeof(buf));
-        if (n <= 0) {
-            break;
+        ssize_t n = read(in, buf, sizeof(buf));
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            return -1;
         }
-        long off = 0;
+        if (n == 0)
+            return 0;
+        ssize_t off = 0;
         while (off < n) {
-            long w = write(1, buf + off, n - off);
-            if (w <= 0) {
-                return 1;
+            ssize_t w = write(1, buf + off, (size_t)(n - off));
+            if (w < 0) {
+                if (errno == EINTR)
+                    continue;
+                return -1;
             }
             off += w;
         }
     }
-    return 0;
 }
 
 int main(int argc, char *argv[]) {
-    if (argc < 2) {
-        return copy_fd(0);
-    }
+    if (argc < 2)
+        return copy_fd(0) == 0 ? 0 : 1;
+    int status = 0;
     for (int i = 1; i < argc; i++) {
         int fd = open(argv[i], O_RDONLY);
         if (fd < 0) {
-            printf("cat: %s: %s\n", argv[i], strerror(errno));
+            fprintf(stderr, "cat: %s: %s\n", argv[i], strerror(errno));
+            status = 1;
             continue;
         }
-        copy_fd(fd);
+        if (copy_fd(fd) != 0) {
+            fprintf(stderr, "cat: %s: %s\n", argv[i], strerror(errno));
+            status = 1;
+        }
         close(fd);
     }
-    return 0;
+    return status;
 }

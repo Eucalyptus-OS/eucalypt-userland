@@ -6,37 +6,29 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <dirent.h>
+#include <sys/mount.h>
 #include <sys/stat.h>
-#include <abi/syscalls.h>
-
-typedef long scw;
-extern long __do_syscall_ret(unsigned long);
-extern scw __do_syscall2(long, scw, scw);
 
 #define SRC_DIR "/ram/bin"
-
-static int syscall_mkfs(const char *dev) {
-    return (int)__do_syscall_ret(
-        (unsigned long)__do_syscall2(SYS_MKFS, (scw)dev, 0));
-}
-
-static int syscall_mount(const char *dev, const char *target) {
-    return (int)__do_syscall_ret(
-        (unsigned long)__do_syscall2(SYS_MOUNT, (scw)dev, (scw)target));
-}
 
 static int is_fat16(const char *dev) {
     int fd = open(dev, O_RDONLY);
     if (fd < 0) {
         printf("install: open %s: %s\n", dev, strerror(errno));
-        return 0;
+        return -1;
     }
     unsigned char boot[512];
     ssize_t n = read(fd, boot, sizeof(boot));
+    int read_errno = n < 0 ? errno : 0;
     close(fd);
     if (n != (ssize_t)sizeof(boot)) {
-        printf("install: read %s: short read\n", dev);
-        return 0;
+        if (n < 0) {
+            errno = read_errno;
+            printf("install: read %s: %s\n", dev, strerror(errno));
+        } else {
+            printf("install: read %s: short read\n", dev);
+        }
+        return -1;
     }
     if (boot[510] != 0x55 || boot[511] != 0xAA) {
         return 0;
@@ -73,7 +65,10 @@ static int copy_file(const char *src, const char *dst) {
         }
     }
     if (r < 0) {
-        printf("install: read %s: %s\n", src, strerror(errno));
+        fprintf(stderr, "install: read %s: %s\n", src, strerror(errno));
+        close(in);
+        close(out);
+        return -1;
     }
     close(in);
     close(out);
@@ -83,7 +78,7 @@ static int copy_file(const char *src, const char *dst) {
 static int copy_dir(const char *src, const char *dst) {
     DIR *d = opendir(src);
     if (!d) {
-        printf("install: opendir %s: %s\n", src, strerror(errno));
+        fprintf(stderr, "install: opendir %s: %s\n", src, strerror(errno));
         return -1;
     }
 
@@ -104,41 +99,51 @@ static int copy_dir(const char *src, const char *dst) {
             continue;
         }
         if (S_ISDIR(st.st_mode)) {
-            if (copy_dir(spath, dpath) == 0) {
+            if (copy_dir(spath, dpath) >= 0)
                 copied++;
-            }
             continue;
         }
-        if (copy_file(spath, dpath) == 0) {
+        if (copy_file(spath, dpath) == 0)
             copied++;
-        }
     }
     closedir(d);
     return copied;
 }
 
 int main(int argc, char *argv[]) {
-    const char *dev = (argc > 1) ? argv[1] : NULL;
+    int force_format = argc > 1 && strcmp(argv[1], "-f") == 0;
+    const char *dev = (argc > (force_format ? 2 : 1))
+                          ? argv[force_format ? 2 : 1]
+                          : NULL;
 
-    if (dev == NULL) {
-        printf("install: no target device specified\n");
+    if (dev == NULL || argc != (force_format ? 3 : 2)) {
+        printf("Usage: %s [-f] <device>\n", argv[0]);
+        printf("  -f formats the device and erases all existing contents\n");
         return 1;
     }
 
     printf("install: target %s\n", dev);
 
-    if (!is_fat16(dev)) {
-        printf("install: %s is not a FAT16 volume, formatting\n", dev);
-        if (syscall_mkfs(dev) != 0) {
+    if (force_format) {
+        printf("install: WARNING: formatting %s will erase all contents\n", dev);
+        if (mkfs(dev) != 0) {
             printf("install: mkfs %s: %s\n", dev, strerror(errno));
             return 1;
         }
         printf("install: formatted %s as FAT16\n", dev);
     } else {
+        int fat16 = is_fat16(dev);
+        if (fat16 < 0)
+            return 1;
+        if (!fat16) {
+            printf("install: %s is not FAT16; refusing to format it\n", dev);
+            printf("install: use 'install -f %s' only if erasing it is intended\n", dev);
+            return 1;
+        }
         printf("install: %s already FAT16, keeping data\n", dev);
     }
 
-    if (syscall_mount(dev, "bins") != 0) {
+    if (mount(dev, "bins", "fat16", 0, NULL) != 0) {
         if (errno == EBUSY) {
             printf("install: /bins already mounted\n");
         } else {

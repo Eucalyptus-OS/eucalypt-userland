@@ -11,36 +11,7 @@
 #include <termios.h>
 #include <unistd.h>
 
-#include <abi/syscalls.h>
-
 extern char **environ;
-
-typedef long scw;
-extern long __do_syscall_ret(unsigned long);
-extern scw __do_syscall2(long, scw, scw);
-extern scw __do_syscall3(long, scw, scw, scw);
-
-#ifndef WNOHANG
-#define WNOHANG 1
-#endif
-#ifndef WUNTRACED
-#define WUNTRACED 2
-#endif
-
-static int k_tcgetattr(struct termios *t) {
-    return (int)__do_syscall_ret(
-        (unsigned long)__do_syscall2(SYS_TCGETATTR, 0, (scw)t));
-}
-
-static int k_tcsetattr(const struct termios *t) {
-    return (int)__do_syscall_ret(
-        (unsigned long)__do_syscall2(SYS_TCSETATTR, 0, (scw)t));
-}
-
-static int k_waitpid(int pid, int *status, int options) {
-    return (int)__do_syscall_ret(
-        (unsigned long)__do_syscall3(SYS_WAITPID, pid, (scw)status, (scw)options));
-}
 
 #define MAXLINE 4096
 #define MAX_TOK 512
@@ -48,8 +19,10 @@ static int k_waitpid(int pid, int *status, int options) {
 #define MAX_REDIR 8
 #define MAX_JOBS 16
 #define MAX_JPROC 64
+#define HISTORY_MAX 32
 
 static int interactive;
+static int interactive_pipe;
 static int shell_pgid;
 static int last_status;
 static int want_exit = -1;
@@ -67,25 +40,24 @@ static int is_tty_fd(int fd) {
 }
 
 static void init_environment() {
-    setenv("PATH", "/ram/bin:/bin", 1);
-    setenv("HOME", "/", 1);
-    if (!getenv("PWD")) {
-        char cwd[512];
-        if (getcwd(cwd, sizeof(cwd)) != NULL)
-            setenv("PWD", cwd, 1);
-        else
-            setenv("PWD", "/", 1);
-    }
+    if (!getenv("PATH") || !*getenv("PATH"))
+        setenv("PATH", "/ram/bin:/bins:/bin", 1);
+    if (!getenv("HOME") || !*getenv("HOME"))
+        setenv("HOME", "/home", 1);
+    char cwd[512];
+    if (getcwd(cwd, sizeof(cwd)) != NULL)
+        setenv("PWD", cwd, 1);
+    else
+        setenv("PWD", "/", 1);
     char shlvl[16];
     const char *l = getenv("SHLVL");
     snprintf(shlvl, sizeof(shlvl), "%d", (l && *l) ? atoi(l) + 1 : 1);
     setenv("SHLVL", shlvl, 1);
-    chdir("/home");
 }
 
 static void tm_cooked(void) {
     struct termios t;
-    if (k_tcgetattr(&t) != 0)
+    if (tcgetattr(0, &t) != 0)
         return;
     t.c_iflag |= ICRNL;
     t.c_iflag &= ~(IXON | BRKINT);
@@ -95,22 +67,102 @@ static void tm_cooked(void) {
     t.c_lflag &= ~(IEXTEN | ECHOK | ECHONL);
     t.c_cc[VMIN] = 1;
     t.c_cc[VTIME] = 0;
-    (void)k_tcsetattr(&t);
+    (void)tcsetattr(0, TCSANOW, &t);
 }
 
 static char lbuf[MAXLINE];
 static int lb_pos, lb_len;
+static char history[HISTORY_MAX][MAXLINE];
+static int history_count;
+
+static void history_add(const char *line) {
+    if (!line || !*line)
+        return;
+    if (history_count > 0 && strcmp(history[history_count - 1], line) == 0)
+        return;
+    if (history_count == HISTORY_MAX) {
+        memmove(history, history + 1, sizeof(history[0]) * (HISTORY_MAX - 1));
+        history_count--;
+    }
+    snprintf(history[history_count++], MAXLINE, "%s", line);
+}
+
+static void replace_input_line(char *out, int *length, int max, const char *text) {
+    while (*length > 0) {
+        write(1, "\b \b", 3);
+        (*length)--;
+    }
+    size_t len = strlen(text);
+    if (len >= (size_t)max)
+        len = (size_t)max - 1;
+    memcpy(out, text, len);
+    out[len] = '\0';
+    *length = (int)len;
+    if (len > 0)
+        write(1, out, len);
+}
 
 static int read_line(char *out, int max) {
     int n = 0;
+    int history_cursor = history_count;
+    int have_draft = 0;
+    int escape_state = 0;
+    char draft[MAXLINE] = {0};
     for (;;) {
         if (lb_pos < lb_len) {
             char c = lbuf[lb_pos++];
-            if (c == '\n')
+            if (interactive_pipe && escape_state) {
+                if (escape_state == 1 && c == '[') {
+                    escape_state = 2;
+                    continue;
+                }
+                if (escape_state == 2) {
+                    if (c >= 0x40 && c <= 0x7e) {
+                        escape_state = 0;
+                        if (c == 'A' && history_count > 0) {
+                            if (history_cursor == history_count) {
+                                memcpy(draft, out, (size_t)n + 1);
+                                have_draft = 1;
+                            }
+                            if (history_cursor > 0)
+                                history_cursor--;
+                            replace_input_line(out, &n, max, history[history_cursor]);
+                        } else if (c == 'B' && history_cursor < history_count) {
+                            history_cursor++;
+                            replace_input_line(out, &n, max,
+                                history_cursor == history_count
+                                    ? (have_draft ? draft : "")
+                                    : history[history_cursor]);
+                        }
+                        continue;
+                    }
+                    continue;
+                }
+                escape_state = 0;
+            }
+            if (interactive_pipe && c == '\x1b') {
+                escape_state = 1;
+                continue;
+            }
+            if (c == '\r')
+                c = '\n';
+            if (c == '\n') {
+                if (interactive_pipe)
+                    write(1, "\r\n", 2);
                 break;
+            }
+            if (interactive_pipe && (c == '\b' || c == '\x7f')) {
+                if (n > 0) {
+                    n--;
+                    write(1, "\b \b", 3);
+                }
+                continue;
+            }
             if (n >= max - 1)
                 break;
             out[n++] = c;
+            if (interactive_pipe)
+                write(1, &c, 1);
             continue;
         }
         ssize_t r = read(0, lbuf, sizeof(lbuf));
@@ -632,7 +684,7 @@ static void check_background(void) {
             continue;
         for (;;) {
             int st = 0;
-            int r = k_waitpid(-jb->pgid, &st, WNOHANG | WUNTRACED);
+            int r = waitpid(-jb->pgid, &st, WNOHANG | WUNTRACED);
             if (r < 0 && errno == EINTR)
                 continue;
             if (r <= 0)
@@ -712,6 +764,24 @@ static void cmd_export(char **argv) {
     }
 }
 
+static void cmd_help(void) {
+    puts("Shell built-ins: cd pwd echo export unset env set clear help history exit");
+    puts("Utilities: ls cat cp [-r] mkdir [-p] rmdir rm grep head tail tee which");
+    puts("Games: nxmine, nxtetris");
+    puts("Editor: ekilo <file>    Nano-X terminal: tmterm");
+    puts("Storage: install <device> uses an existing FAT16 volume.");
+    puts("         install -f <device> formats it and ERASES its contents.");
+}
+
+static void cmd_history(char **argv) {
+    if (argv[1] && strcmp(argv[1], "-c") == 0) {
+        history_count = 0;
+        return;
+    }
+    for (int i = 0; i < history_count; i++)
+        printf("%3d  %s\n", i + 1, history[i]);
+}
+
 static int run_builtin(char **argv) {
     if (!argv || !argv[0])
         return -1;
@@ -743,13 +813,30 @@ static int run_builtin(char **argv) {
             printf("%s\n", *e);
         return 0;
     }
+    if (strcmp(argv[0], "help") == 0) {
+        cmd_help();
+        return 0;
+    }
+    if (strcmp(argv[0], "history") == 0) {
+        cmd_history(argv);
+        return 0;
+    }
     if (strcmp(argv[0], "unset") == 0) {
         for (int i = 1; argv[i]; i++)
             unsetenv(argv[i]);
         return 0;
     }
     if (strcmp(argv[0], "clear") == 0) {
-        write(1, "\x1b[2J\x1b[H", 6);
+        static const char sequence[] = "\x1b[2J\x1b[H";
+        ssize_t written = write(1, sequence, sizeof(sequence) - 1);
+        if (written < 0) {
+            fprintf(stderr, "sh: clear: %s\n", strerror(errno));
+            return 1;
+        }
+        if ((size_t)written != sizeof(sequence) - 1) {
+            fprintf(stderr, "sh: clear: short write\n");
+            return 1;
+        }
         return 0;
     }
     return -1;
@@ -760,6 +847,8 @@ static void spawn_child(struct cmd *c, int pgid, int (*pipes)[2], int npipe,
     if (jc) {
         int grp = (pgid == 0) ? (int)getpid() : pgid;
         setpgid(0, grp);
+    }
+    if (jc || interactive) {
         child_reset_signals();
     } else {
         set_handler(SIGPIPE, SIG_DFL);
@@ -814,22 +903,31 @@ static int run_pipeline(struct pipeline *p, int jc) {
     int pipes[31][2];
 
     if (npipe > 0) {
-        for (int i = 0; i < npipe; i++)
+        for (int i = 0; i < npipe; i++) {
             if (pipe(pipes[i]) != 0) {
                 fprintf(stderr, "sh: pipe: %s\n", strerror(errno));
+                for (int j = 0; j < i; j++) {
+                    close(pipes[j][0]);
+                    close(pipes[j][1]);
+                }
                 return 1;
             }
+        }
     }
 
     int pgid = 0;
     int lastpid = 0;
+    pid_t child_pids[MAX_CMD];
+    int spawned = 0;
+    int fork_failed = 0;
     struct job *jb = NULL;
     struct job local;
     memset(&local, 0, sizeof(local));
 
     if (jc || p->bg) {
-        jb = jc ? &jobs[0] : NULL;
-        if (jc) {
+        int persistent_job = jc || (p->bg && interactive);
+        jb = persistent_job ? &jobs[0] : NULL;
+        if (persistent_job) {
             for (int i = 0; i < MAX_JOBS; i++)
                 if (!jobs[i].used) {
                     jb = &jobs[i];
@@ -845,6 +943,7 @@ static int run_pipeline(struct pipeline *p, int jc) {
             }
             memset(jb, 0, sizeof(*jb));
             jb->used = 1;
+            jb->isbg = p->bg;
         } else {
             jb = &local; // non-interactive bg: track but never poll
         }
@@ -857,13 +956,16 @@ static int run_pipeline(struct pipeline *p, int jc) {
     for (int i = 0; i < ncmd; i++) {
         pid_t pid = fork();
         if (pid == 0) {
-            spawn_child(&p->cmds[i], pgid, npipe > 0 ? pipes : NULL, npipe, i, ncmd, jc);
+            spawn_child(&p->cmds[i], pgid, npipe > 0 ? pipes : NULL, npipe, i, ncmd,
+                        jc || p->bg);
             _exit(0);
         }
         if (pid < 0) {
             fprintf(stderr, "sh: fork: %s\n", strerror(errno));
+            fork_failed = 1;
             break;
         }
+        child_pids[spawned++] = pid;
         lastpid = (int)pid;
         if (pgid == 0)
             pgid = (int)pid;
@@ -872,6 +974,8 @@ static int run_pipeline(struct pipeline *p, int jc) {
             job_record(jb, pid);
         }
     }
+    if (jb)
+        jb->pgid = pgid;
 
     if (npipe > 0)
         for (int i = 0; i < npipe; i++) {
@@ -882,7 +986,7 @@ static int run_pipeline(struct pipeline *p, int jc) {
     if (p->bg) {
         if (jb && jb->used)
             printf("[%d] %d\n", job_number(jb), pgid);
-        return 0;
+        return fork_failed ? 1 : 0;
     }
 
     // foreground
@@ -896,7 +1000,7 @@ static int run_pipeline(struct pipeline *p, int jc) {
     if (jc) {
         for (;;) {
             int ws = 0;
-            int r = k_waitpid(-pgid, &ws, WUNTRACED);
+            int r = waitpid(-pgid, &ws, WUNTRACED);
             if (r < 0 && errno == EINTR)
                 continue;
             if (r <= 0)
@@ -918,18 +1022,27 @@ static int run_pipeline(struct pipeline *p, int jc) {
             job_remove(jb);
         }
     } else {
-        int r = k_waitpid(lastpid > 0 ? lastpid : -1, &st, 0);
-        if (r > 0) {
-            if (WIFEXITED(st))
-                ret = WEXITSTATUS(st);
-            else if (WIFSIGNALED(st))
-                ret = 128 + WTERMSIG(st);
-            else
-                ret = 1;
+        for (int i = 0; i < spawned; i++) {
+            int r;
+            do {
+                r = waitpid(child_pids[i], &st, 0);
+            } while (r < 0 && errno == EINTR);
+            if (r < 0) {
+                fprintf(stderr, "sh: waitpid: %s\n", strerror(errno));
+                continue;
+            }
+            if (r == lastpid) {
+                if (WIFEXITED(st))
+                    ret = WEXITSTATUS(st);
+                else if (WIFSIGNALED(st))
+                    ret = 128 + WTERMSIG(st);
+                else
+                    ret = 1;
+            }
         }
     }
 
-    return ret;
+    return fork_failed ? 1 : ret;
 }
 
 enum { SEP_NONE, SEP_AND, SEP_OR };
@@ -1018,7 +1131,7 @@ static void run_line(const char *line) {
                     continue;
                 }
             }
-            prev_status = run_pipeline(&P, interactive);
+            prev_status = run_pipeline(&P, interactive && !interactive_pipe);
             last_status = prev_status;
         } else {
             prev_status = last_status;
@@ -1047,14 +1160,21 @@ static void print_prompt(void) {
 int main(int argc, char **argv) {
     init_environment();
 
-    int run_c = argc > 1 && strcmp(argv[1], "-c") == 0;
-    char *script = NULL;
-    if (!run_c && argc > 1)
-        script = argv[1];
+    int argi = 1;
+    int force_interactive = 0;
+    if (argi < argc && strcmp(argv[argi], "-i") == 0) {
+        force_interactive = 1;
+        argi++;
+    }
 
-    if (run_c && argc > 2) {
+    int run_c = argi < argc && strcmp(argv[argi], "-c") == 0;
+    char *script = NULL;
+    if (!run_c && argi < argc)
+        script = argv[argi];
+
+    if (run_c && argi + 1 < argc) {
         interactive = 0;
-        run_line(argv[2]);
+        run_line(argv[argi + 1]);
         return last_status;
     }
 
@@ -1067,14 +1187,19 @@ int main(int argc, char **argv) {
         dup2(fd, 0);
         if (fd != 0)
             close(fd);
-        interactive = is_tty_fd(0);
+        int tty_stdin = is_tty_fd(0);
+        interactive = force_interactive || tty_stdin;
+        interactive_pipe = force_interactive && !tty_stdin && !script;
     } else {
-        interactive = is_tty_fd(0);
+        int tty_stdin = is_tty_fd(0);
+        interactive = force_interactive || tty_stdin;
+        interactive_pipe = force_interactive && !tty_stdin;
     }
 
     if (interactive) {
         shell_ignore_signals();
-        tm_cooked();
+        if (!interactive_pipe)
+            tm_cooked();
         shell_pgid = (int)getpgrp();
         printf("Eucalypt sh\n");
     } else {
@@ -1092,6 +1217,8 @@ int main(int argc, char **argv) {
             break; // -1 error, -2 EOF
         if (n == 0)
             continue; // empty line (Enter) or blank script line
+        if (interactive && !script)
+            history_add(line);
         run_line(line);
         if (want_exit >= 0)
             break;

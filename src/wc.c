@@ -4,16 +4,20 @@
 #include <fcntl.h>
 #include <unistd.h>
 
-static void wc_fd(int fd, long *lines, long *words, long *bytes) {
+static int wc_fd(int fd, long *lines, long *words, long *bytes) {
     char buf[4096];
     int inword = 0;
     *lines = *words = *bytes = 0;
     for (;;) {
-        long r = read(fd, buf, sizeof(buf));
-        if (r <= 0) {
-            break;
+        ssize_t r = read(fd, buf, sizeof(buf));
+        if (r < 0) {
+            if (errno == EINTR)
+                continue;
+            return -1;
         }
-        for (long i = 0; i < r; i++) {
+        if (r == 0)
+            return 0;
+        for (ssize_t i = 0; i < r; i++) {
             (*bytes)++;
             char c = buf[i];
             if (c == '\n') {
@@ -32,27 +36,35 @@ static void wc_fd(int fd, long *lines, long *words, long *bytes) {
 int main(int argc, char *argv[]) {
     if (argc < 2) {
         long l, w, b;
-        wc_fd(0, &l, &w, &b);
+        if (wc_fd(0, &l, &w, &b) != 0) {
+            fprintf(stderr, "wc: stdin: %s\n", strerror(errno));
+            return 1;
+        }
         printf("%8ld %7ld %8ld\n", l, w, b);
         return 0;
     }
     long tl = 0, tw = 0, tb = 0;
+    int status = 0;
     for (int i = 1; i < argc; i++) {
         int fd = open(argv[i], O_RDONLY);
         if (fd < 0) {
-            printf("wc: %s: %s\n", argv[i], strerror(errno));
+            fprintf(stderr, "wc: %s: %s\n", argv[i], strerror(errno));
+            status = 1;
             continue;
         }
         long l, w, b;
-        wc_fd(fd, &l, &w, &b);
-        printf("%8ld %7ld %8ld %s\n", l, w, b, argv[i]);
-        tl += l;
-        tw += w;
-        tb += b;
+        if (wc_fd(fd, &l, &w, &b) != 0) {
+            fprintf(stderr, "wc: %s: %s\n", argv[i], strerror(errno));
+            status = 1;
+        } else {
+            printf("%8ld %7ld %8ld %s\n", l, w, b, argv[i]);
+            tl += l;
+            tw += w;
+            tb += b;
+        }
         close(fd);
     }
-    if (argc > 2) {
+    if (argc > 2)
         printf("%8ld %7ld %8ld total\n", tl, tw, tb);
-    }
-    return 0;
+    return status;
 }

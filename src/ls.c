@@ -19,7 +19,7 @@ static void sort_names(char **names, int count) {
 static int list_dir(const char *path, int show_all) {
     DIR *d = opendir(path);
     if (!d) {
-        printf("ls: %s: %s\n", path, strerror(errno));
+        fprintf(stderr, "ls: %s: %s\n", path, strerror(errno));
         return 1;
     }
 
@@ -71,11 +71,13 @@ int main(int argc, char *argv[]) {
     if (i >= argc) {
         return list_dir(".", show_all);
     }
+    int status = 0;
     for (; i < argc; i++) {
         if (argc - (show_all ? 2 : 1) > 1) {
             printf("%s:\n", argv[i]);
         }
-        list_dir(argv[i], show_all);
+        if (list_dir(argv[i], show_all) != 0)
+            status = 1;
     }
-    return 0;
+    return status;
 }
