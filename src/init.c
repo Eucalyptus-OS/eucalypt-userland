@@ -43,10 +43,7 @@ int main(void) {
 
     spawn("/ram/bin/nano-X", "nano-X");
     sleep(2);
-    spawn("/ram/bin/nxclock", "nxclock");
-    sleep(1);
-    spawn("/ram/bin/nxeyes", "nxeyes");
-    spawn("/ram/bin/tmterm", "txtetris");
+    spawn("/ram/bin/tmterm", "tmterm");
 
     for (;;) {
         if (wait(NULL) < 0)
